@@ -1,22 +1,33 @@
 {
-  "name": "homebridge-milight",
-  "version": "1.1.6",
-  "description": "MiLight/LimitlessLED/Easybulb Plugin for Homebridge: https://github.com/nfarina/homebridge",
+  "name": "homebridge-milight-hb2",
+  "displayName": "MiLight",
+  "version": "2.0.0",
+  "description": "MiLight/LimitlessLED/Easybulb platform plugin for Homebridge 1.8+ and Homebridge 2",
   "author": "Sam Edwards <sam@samedwards.ca> (https://samedwards.ca/)",
   "license": "MIT",
   "repository": {
     "type": "git",
-    "url": "git://github.com/dotsam/homebridge-milight.git"
+    "url": "git://github.com/beekay81/homebridge-milight-hb2.git"
   },
-  "preferGlobal": true,
   "bugs": {
-    "url": "http://github.com/dotsam/homebridge-milight/issues"
+    "url": "http://github.com/beekay81/homebridge-milight-hb2/issues"
   },
+  "main": "index.js",
+  "files": [
+    "index.js",
+    "config.schema.json",
+    "README.md",
+    "LICENSE"
+  ],
   "keywords": [
-    "homebridge-plugin"
+    "homebridge-plugin",
+    "milight",
+    "limitlessled",
+    "easybulb"
   ],
   "engines": {
-    "homebridge": ">=0.4.27"
+    "node": "^20.18.0 || ^22.10.0 || ^24.0.0",
+    "homebridge": "^1.8.0 || ^2.0.0-beta.0"
   },
   "dependencies": {
     "node-milight-promise": "^0.3.2"

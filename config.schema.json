@@ -1,0 +1,97 @@
+{
+  "pluginAlias": "MiLight",
+  "pluginType": "platform",
+  "singular": true,
+  "headerDisplay": "Zones are numbered 1-4 in the order of the list (1-8 for fullColor on v6 with 8-zone support). Leave a zone empty to skip it.",
+  "schema": {
+    "type": "object",
+    "properties": {
+      "name": {
+        "title": "Name",
+        "type": "string",
+        "default": "MiLight"
+      },
+      "bridges": {
+        "title": "Bridges",
+        "type": "array",
+        "items": {
+          "type": "object",
+          "properties": {
+            "ip_address": {
+              "title": "IP address",
+              "type": "string",
+              "format": "ipv4",
+              "description": "IP address of the WiFi bridge. Defaults to broadcast, but a fixed address is recommended."
+            },
+            "port": {
+              "title": "Port",
+              "type": "integer",
+              "placeholder": "8899"
+            },
+            "version": {
+              "title": "Bridge version",
+              "type": "string",
+              "default": "v2",
+              "oneOf": [
+                { "title": "v2 (3-byte UDP commands)", "enum": ["v2"] },
+                { "title": "v3 (2-byte UDP commands)", "enum": ["v3"] },
+                { "title": "v6 (iBox / bridge 3.0)", "enum": ["v6"] }
+              ]
+            },
+            "delay": {
+              "title": "Delay between commands (ms)",
+              "type": "integer",
+              "placeholder": "100"
+            },
+            "repeat": {
+              "title": "Command repeat",
+              "type": "integer",
+              "placeholder": "3",
+              "description": "Use 1 for rgb or white bulbs so brightness/temperature is not changed more than desired."
+            },
+            "debounceTime": {
+              "title": "Debounce time (ms)",
+              "type": "integer",
+              "placeholder": "150"
+            },
+            "use8Zone": {
+              "title": "Use 8 zones for fullColor bulbs (v6 only)",
+              "type": "boolean"
+            },
+            "lights": {
+              "title": "Lights",
+              "type": "object",
+              "properties": {
+                "fullColor": {
+                  "title": "fullColor (v6 only)",
+                  "type": "array",
+                  "items": { "title": "Name", "type": "string" }
+                },
+                "rgbw": {
+                  "title": "rgbw",
+                  "type": "array",
+                  "items": { "title": "Name", "type": "string" }
+                },
+                "rgb": {
+                  "title": "rgb (single zone)",
+                  "type": "array",
+                  "items": { "title": "Name", "type": "string" }
+                },
+                "white": {
+                  "title": "white",
+                  "type": "array",
+                  "items": { "title": "Name", "type": "string" }
+                },
+                "bridge": {
+                  "title": "bridge light (iBox1, v6 only)",
+                  "type": "array",
+                  "items": { "title": "Name", "type": "string" }
+                }
+              }
+            }
+          }
+        }
+      }
+    }
+  }
+}

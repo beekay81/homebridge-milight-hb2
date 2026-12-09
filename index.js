@@ -1,428 +1,579 @@
-var Milight = require("node-milight-promise").MilightController;
-var helper = require("node-milight-promise").helper;
-var inherits = require('util').inherits;
-
 "use strict";
 
-var Service, Characteristic;
+const Milight = require("node-milight-promise");
 
-module.exports = function(homebridge) {
-  Service = homebridge.hap.Service;
-  Characteristic = homebridge.hap.Characteristic;
+const MilightController = Milight.MilightController;
+const MilightHelper = Milight.helper;
 
-  homebridge.registerPlatform("homebridge-milight", "MiLight", MiLightPlatform);
+const PLUGIN_NAME = "homebridge-milight-hb2";
+const PLATFORM_NAME = "MiLight";
+
+const LIGHT_TYPES = ["fullColor", "rgbw", "rgb", "white", "bridge"];
+const COLOR_TYPES = ["fullColor", "fullColor8Zone", "rgbw", "rgb", "bridge"];
+const FULL_COLOR_TYPES = ["fullColor", "fullColor8Zone"];
+const COLOR_TEMP_TYPES = ["fullColor", "fullColor8Zone", "white"];
+
+// maxValue 370 = 2700K (1000000/2700), minValue 153 = 6500K (1000000/6500)
+const CT_MIN = 153;
+const CT_MAX = 370;
+
+// Order matters: this is the order in which changed characteristics are sent to the bulb
+const UPDATE_ORDER = ["On", "Saturation", "ColorTemperature", "Hue", "Brightness"];
+
+let hap;
+
+module.exports = (api) => {
+  hap = api.hap;
+  api.registerPlatform(PLUGIN_NAME, PLATFORM_NAME, MiLightPlatform);
 };
 
-function MiLightPlatform(log, config) {
-  this.log = log;
-  this.config = config;
+function isSkipped(name) {
+  return name === null || name === undefined || name === "";
 }
 
-MiLightPlatform.prototype.accessories = function(callback) {
-  var foundBulbs = [];
-  var bridgeControllers = {};
-  var platform = this;
+class MiLightPlatform {
+  constructor(log, config, api) {
+    this.log = log;
+    this.config = config || {};
+    this.api = api;
+  }
 
-  if (this.config.bridges.length > 0) {
-    for (var bridgeConfig of this.config.bridges) {
+  // Static platform: keeps the HomeKit identity of existing accessories (rooms, scenes, automations)
+  accessories(callback) {
+    const foundBulbs = [];
+    const buses = new Map();
+    const bridges = Array.isArray(this.config.bridges) ? this.config.bridges : [];
 
-      // Construct or parse unique bridge host address
-      if (bridgeConfig.host) {
-        var hostBits = bridgeConfig.host.split(":");
-        bridgeConfig.ip_address = hostBits[0];
-        bridgeConfig.port = parseInt(hostBits[1], 10);
-      } else {
-        bridgeConfig.host = bridgeConfig.ip_address ? bridgeConfig.ip_address : "";
-        if (bridgeConfig.port) {
-          bridgeConfig.host += ":" + bridgeConfig.port;
-        }
-      }
+    if (bridges.length === 0) {
+      this.log.error("No bridges defined.");
+    }
 
-      if (bridgeConfig.lights && Object.keys(bridgeConfig.lights).length > 0) {
+    for (const bridgeConfig of bridges) {
+      this.setupBridge(bridgeConfig, buses, foundBulbs);
+    }
 
-        // Setting appropriate commands per bridge version. Defaults to v2 as those are the commands that previous versions of the plugin used
-        if (!bridgeConfig.version) {
-          bridgeConfig.version = "v2";
-        }
+    if (foundBulbs.length === 0) {
+      this.log.error("No valid bulbs found in any bridge.");
+    }
 
-        for (var lightType in bridgeConfig.lights) {
-          if (["fullColor", "rgbw", "rgb", "white", "bridge"].indexOf(lightType) === -1) {
-            this.log.error("Invalid bulb type '%s' specified.", lightType);
-          } else if (bridgeConfig.version !== "v6" && ["fullColor", "bridge"].indexOf(lightType) > -1) {
-            this.log.error("Bulb type '%s' only available with v6 bridge!", lightType);
-          } else {
-            var zonesLength = bridgeConfig.lights[lightType].length;
+    // Catch errors from node-milight-promise
+    for (const [host, bus] of buses) {
+      Promise.resolve(bus.controller.ready()).catch((e) => {
+        this.log.error("[%s] %s", host, e && e.message ? e.message : e);
+      });
+    }
 
-            if (zonesLength < 1) {
-              this.log.error("No bulbs found in '%s' configuration.", lightType);
-              zonesLength = 0;
-            } else if (["rgb", "bridge"].indexOf(lightType) > -1 && zonesLength > 1) {
-              this.log.warn("Bulb type '%s' only supports a single zone. Only the first defined bulb will be used.", lightType);
-              zonesLength = 1;
-            } else if (zonesLength > 4) {
-              if (bridgeConfig.version !== "v6") {
-                this.log.warn("Only a maximum of 4 zones per bulb type are supported per bridge. Only recognizing the first 4 zones.");
-                zonesLength = 4;
-              } else if (lightType === "fullColor" && bridgeConfig.use8Zone === undefined) {
-                this.log.info("More than 4 fullColor bulbs added to a v6 bridge, enabling 8-zone support. May not work with all bridges/bulbs. Set the `use8Zone` property of the bridge config to either silence this message or disable this functionality.")
-                bridgeConfig.use8Zone = true;
+    callback(foundBulbs);
+  }
 
-                if (zonesLength > 8) {
-                  this.log.warn("Only a maximum of 8 zones per bulb type are supported per bridge. Only recognizing the first 8 zones.");
-                  zonesLength = 8;
-                }
-              } else if (lightType === "fullColor" && bridgeConfig.use8Zone === false) {
-                zonesLength = 4;
-                bridgeConfig.use8Zone = false;
-              }
-            }
+  setupBridge(bridgeConfig, buses, foundBulbs) {
+    // Construct or parse unique bridge host address
+    let ip = bridgeConfig.ip_address;
+    let port = bridgeConfig.port;
+    let host;
 
-            if (zonesLength > 0) {
-              // If it hasn't been already, initialize a new controller to be used for all zones defined for this bridge
-              if (typeof(bridgeControllers[bridgeConfig.host]) != "object") {
-                bridgeControllers[bridgeConfig.host] = new Milight({
-                  ip: bridgeConfig.ip_address,
-                  port: bridgeConfig.port,
-                  host: bridgeConfig.host,
-                  delayBetweenCommands: bridgeConfig.delay,
-                  commandRepeat: bridgeConfig.repeat,
-                  type: bridgeConfig.version,
-                  fullSync: bridgeConfig.fullSync || false,
-                  sendKeepAlives: bridgeConfig.sendKeepAlives,
-                  sessionTimeout: bridgeConfig.sessionTimeout
-                });
-
-                // Attach the right commands to the bridgeController object
-                if (bridgeConfig.version === "v6") {
-                  bridgeControllers[bridgeConfig.host].commands = require("node-milight-promise").commandsV6;
-                } else if (bridgeConfig.version === "v3") {
-                  bridgeControllers[bridgeConfig.host].commands = require("node-milight-promise").commands2;
-                } else {
-                  bridgeControllers[bridgeConfig.host].commands = require("node-milight-promise").commands;
-                }
-
-                // Used to keep track of the last targeted bulb
-                bridgeControllers[bridgeConfig.host].lastSent = {
-                  bulb: null
-                };
-              }
-
-              // Create bulb accessories for all of the defined zones
-              for (var i = 0; i < zonesLength; i++) {
-                var bulbConfig = {};
-                if (bulbConfig.name = bridgeConfig.lights[lightType][i]) {
-                  if (lightType === "fullColor" && bridgeConfig.use8Zone === true) {
-                    bulbConfig.type = "fullColor8Zone";
-                  } else {
-                    bulbConfig.type = lightType;
-                  }
-                  bulbConfig.zone = i + 1;
-                  var bulb = new MiLightAccessory(bulbConfig, bridgeControllers[bridgeConfig.host], this.log);
-                  foundBulbs.push(bulb);
-                } else if (bridgeConfig.lights[lightType][i] !== null) {
-                  this.log.error("Unable to add light from '%s' array, index %d", lightType, i);
-                }
-              }
-            }
-          }
-        }
-      } else {
-        this.log.error("Could not read any lights from bridge %s", bridgeConfig.host);
+    if (bridgeConfig.host) {
+      const hostBits = String(bridgeConfig.host).split(":");
+      host = bridgeConfig.host;
+      ip = hostBits[0];
+      port = hostBits[1] ? parseInt(hostBits[1], 10) : undefined;
+    } else {
+      host = ip || "";
+      if (port) {
+        host += ":" + port;
       }
     }
-  } else {
-    this.log.error("No bridges defined.")
+
+    const lights = bridgeConfig.lights;
+    if (!lights || Object.keys(lights).length === 0) {
+      this.log.error("Could not read any lights from bridge %s", host);
+      return;
+    }
+
+    // Defaults to v2 as those are the commands that previous versions of the plugin used
+    const version = bridgeConfig.version || "v2";
+    const debounceTime = bridgeConfig.debounceTime || 150;
+    let use8Zone = bridgeConfig.use8Zone;
+
+    for (const lightType of Object.keys(lights)) {
+      const names = lights[lightType];
+
+      if (!LIGHT_TYPES.includes(lightType)) {
+        this.log.error("Invalid bulb type '%s' specified.", lightType);
+        continue;
+      }
+      if (version !== "v6" && ["fullColor", "bridge"].includes(lightType)) {
+        this.log.error("Bulb type '%s' only available with v6 bridge!", lightType);
+        continue;
+      }
+      if (!Array.isArray(names) || names.length < 1) {
+        this.log.error("No bulbs found in '%s' configuration.", lightType);
+        continue;
+      }
+
+      let zonesLength = names.length;
+
+      if (["rgb", "bridge"].includes(lightType) && zonesLength > 1) {
+        this.log.warn("Bulb type '%s' only supports a single zone. Only the first defined bulb will be used.", lightType);
+        zonesLength = 1;
+      } else if (zonesLength > 4) {
+        if (version !== "v6") {
+          this.log.warn("Only a maximum of 4 zones per bulb type are supported per bridge. Only recognizing the first 4 zones.");
+          zonesLength = 4;
+        } else if (lightType === "fullColor") {
+          if (use8Zone === undefined) {
+            this.log.info("More than 4 fullColor bulbs added to a v6 bridge, enabling 8-zone support. May not work with all bridges/bulbs. Set the `use8Zone` property of the bridge config to either silence this message or disable this functionality.");
+            use8Zone = true;
+          }
+          if (use8Zone === false) {
+            zonesLength = 4;
+          } else if (zonesLength > 8) {
+            this.log.warn("Only a maximum of 8 zones per bulb type are supported per bridge. Only recognizing the first 8 zones.");
+            zonesLength = 8;
+          }
+        } else {
+          this.log.warn("Only a maximum of 4 zones per bulb type are supported. Only recognizing the first 4 zones.");
+          zonesLength = 4;
+        }
+      }
+
+      // One controller per physical bridge, shared by all zones/bulb types defined for it
+      let bus = buses.get(host);
+      if (!bus) {
+        const controller = new MilightController({
+          ip: ip,
+          port: port,
+          host: host,
+          delayBetweenCommands: bridgeConfig.delay,
+          commandRepeat: bridgeConfig.repeat,
+          type: version,
+          fullSync: bridgeConfig.fullSync || false,
+          sendKeepAlives: bridgeConfig.sendKeepAlives,
+          sessionTimeout: bridgeConfig.sessionTimeout,
+          commands: Milight.commands,
+        });
+
+        let commands = Milight.commands;
+        if (version === "v6") {
+          commands = Milight.commandsV6;
+        } else if (version === "v3") {
+          commands = Milight.commands2;
+        }
+        controller.commands = commands;
+
+        bus = {
+          host: host,
+          version: version,
+          controller: controller,
+          commands: commands,
+          // Used to keep track of the last targeted bulb
+          lastSent: "",
+        };
+        buses.set(host, bus);
+      }
+
+      for (let i = 0; i < zonesLength; i++) {
+        if (isSkipped(names[i])) {
+          continue;
+        }
+
+        foundBulbs.push(new MiLightAccessory(this, bus, {
+          name: String(names[i]),
+          type: (lightType === "fullColor" && use8Zone === true) ? "fullColor8Zone" : lightType,
+          zone: i + 1,
+          debounceTime: debounceTime,
+        }));
+      }
+    }
+  }
+}
+
+class MiLightAccessory {
+  constructor(platform, bus, bulbConfig) {
+    this.log = platform.log;
+    this.platformName = platform.config.name || PLATFORM_NAME;
+
+    this.name = bulbConfig.name;
+    this.zone = bulbConfig.zone;
+    this.type = bulbConfig.type;
+    this.debounceTime = bulbConfig.debounceTime;
+
+    this.bus = bus;
+    this.version = bus.version;
+    this.commands = bus.commands;
+
+    // Last values we actually sent to the bulb (order is important)
+    // Should match HAP Characteristic.getDefaultValue()
+    this.state = {
+      On: false,
+      Saturation: 0,
+      ColorTemperature: CT_MIN,
+      Hue: 0,
+      Brightness: 100,
+      colorMode: false, // Default to white mode
+      whiteBrightness: 100,
+      colorBrightness: 100,
+    };
+
+    this.timer = null;
+    this.createServices();
   }
 
-  if (foundBulbs.length <= 0) {
-    this.log.error("No valid bulbs found in any bridge.");
+  // ---------------------------------------------------------------- HomeKit
+
+  createServices() {
+    const { Service, Characteristic } = hap;
+
+    this.informationService = new Service.AccessoryInformation();
+    this.informationService
+      .setCharacteristic(Characteristic.Manufacturer, this.platformName)
+      .setCharacteristic(Characteristic.Model, this.type)
+      .setCharacteristic(Characteristic.SerialNumber, `${this.bus.host || "broadcast"}-${this.type}-${this.zone}`);
+
+    this.service = new Service.Lightbulb(this.name);
+
+    // All "set" events only schedule a debounced update, which then goes through the
+    // changed characteristics in the correct order and sends the commands to the bridge.
+    this.service.getCharacteristic(Characteristic.On)
+      .onSet((value) => this.scheduleUpdate("On", value));
+
+    this.service.getCharacteristic(Characteristic.Brightness)
+      .onSet((value) => this.scheduleUpdate("Brightness", value));
+
+    if (COLOR_TYPES.includes(this.type)) {
+      this.service.getCharacteristic(Characteristic.Saturation)
+        .onSet((value) => this.scheduleUpdate("Saturation", value));
+
+      this.service.getCharacteristic(Characteristic.Hue)
+        .onSet((value) => this.scheduleUpdate("Hue", value));
+    }
+
+    if (COLOR_TEMP_TYPES.includes(this.type)) {
+      this.service.getCharacteristic(Characteristic.ColorTemperature)
+        .setProps({ minValue: CT_MIN, maxValue: CT_MAX })
+        .updateValue(CT_MIN)
+        .onSet((value) => this.scheduleUpdate("ColorTemperature", value));
+    }
   }
 
-  // Catch errors from node-milight-promise
-  for (const bridgeController in bridgeControllers) {
-    bridgeControllers[bridgeController].ready().catch(function(e) {
-      platform.log.error("[%s] %s", bridgeController, e.message);
+  getServices() {
+    return [this.informationService, this.service];
+  }
+
+  identify() {
+    this.log.info("[%s] Identify requested!", this.name);
+  }
+
+  scheduleUpdate(characteristic, value) {
+    this.log.debug("[%s] Received HomeKit request to set %s to %s", this.name, characteristic, value);
+
+    clearTimeout(this.timer);
+    this.timer = setTimeout(() => {
+      try {
+        this.updateBulb();
+      } catch (e) {
+        this.log.error("[%s] Failed to update bulb: %s", this.name, e && e.message ? e.message : e);
+      }
+    }, this.debounceTime);
+  }
+
+  charValue(characteristic) {
+    return this.service.getCharacteristic(hap.Characteristic[characteristic]).value;
+  }
+
+  // ------------------------------------------------------------ bridge I/O
+
+  send(commands) {
+    Promise.resolve(this.bus.controller.sendCommands(commands)).catch((e) => {
+      this.log.error("[%s] %s", this.name, e && e.message ? e.message : e);
     });
   }
 
-  callback(foundBulbs);
-};
-
-function MiLightAccessory(bulbConfig, bridgeController, log) {
-  this.log = log;
-
-  // config info
-  this.name = bulbConfig.name;
-  this.zone = bulbConfig.zone;
-  this.type = bulbConfig.type;
-
-  // have to keep track of the last values we set brightness and colour temp to for rgb/white bulbs
-  this.brightness = -1;
-  this.hue = -1;
-  this.ct = -1;
-
-  // assign to the bridge
-  this.light = bridgeController;
-
-  // set the version from the bridge
-  this.version = this.light.type;
-
-  // use the right commands for this bridge
-  this.commands = this.light.commands;
-
-  // keep track of the last bulb an 'on' command was sent to
-  this.lastSent = this.light.lastSent;
-
-}
-
-MiLightAccessory.prototype.setPowerState = function(powerOn, callback) {
-  if (powerOn) {
-    if (this.lastSent.bulb === this.type + this.zone) {
-      this.log.debug("[" + this.name + "] Omitting 'on' command as we've sent it to this bulb most recently");
-    } else {
-      this.log("[" + this.name + "] Setting power state to on");
-      this.lastSent.bulb = this.type + this.zone;
-      this.light.sendCommands(this.commands[this.type].on(this.zone));
-    }
-  } else {
-    this.log("[" + this.name + "] Setting power state to off");
-    this.lastSent.bulb = null;
-    this.light.sendCommands(this.commands[this.type].off(this.zone));
+  pause(ms) {
+    Promise.resolve(this.bus.controller.pause(ms)).catch((e) => {
+      this.log.error("[%s] %s", this.name, e && e.message ? e.message : e);
+    });
   }
-  callback(null);
-};
 
-MiLightAccessory.prototype.setBrightness = function(level, callback) {
-  if (level === 0) {
-    // If brightness is set to 0, turn off the bulb
-    this.log("[" + this.name + "] Setting brightness to 0 (off)");
-    this.lightbulbService.setCharacteristic(Characteristic.On, false);
-  } else if (level <= 5 && this.type !== "rgb") {
-    // If setting brightness to 5 or lower, instead set night mode for bulbs that support it
-    this.log("[" + this.name + "] Setting night mode");
+  // Zone is the first argument for everything except the v6 "bridge" bulb and the older bridge versions
+  usesZoneArgument() {
+    return this.version === "v6" && this.type !== "bridge";
+  }
 
-    this.light.sendCommands(this.commands[this.type].off(this.zone));
+  // ------------------------------------------------------------- updating
+
+  updateBulb() {
+    this.brightnessRequested = this.service.testCharacteristic(hap.Characteristic.Brightness)
+      && this.charValue("Brightness") !== this.state.Brightness;
+
+    for (const characteristic of UPDATE_ORDER) {
+      if (!this.service.testCharacteristic(hap.Characteristic[characteristic])) {
+        continue;
+      }
+
+      const value = this.charValue(characteristic);
+
+      if (characteristic === "On") {
+        this.updatePower(value);
+        continue;
+      }
+
+      if (this.state[characteristic] === value) {
+        this.log.debug("[%s] Characteristic %s is already set to %s, no action taken", this.name, characteristic, value);
+        continue;
+      }
+
+      if (characteristic === "Hue" && this.charValue("Saturation") === 0) {
+        this.state.Hue = value;
+        this.log.debug("[%s] Not setting bulb hue to %d as we've already put the bulb in white mode (saturation == 0)", this.name, value);
+        continue;
+      }
+
+      this.state[characteristic] = this["set" + characteristic](value);
+    }
+  }
+
+  updatePower(on) {
+    const brightness = this.charValue("Brightness");
+
+    if (on && brightness > 0 && brightness <= 5 && this.type !== "rgb") {
+      // Bulb is to be set to night mode instead of being switched on normally
+      if (!this.state.On || this.state.Brightness !== brightness) {
+        this.setNightMode();
+        this.state.Brightness = brightness;
+      } else {
+        this.log.debug("[%s] Bulb already in night mode, avoiding sending 'on' command", this.name);
+      }
+      this.state.On = true;
+      return;
+    }
+
+    this.setOn(on);
+  }
+
+  setOn(value) {
+    if (value) {
+      if (this.bus.lastSent === this.type + this.zone) {
+        this.log.debug("[%s] Omitting 'on' command as we've sent it to this bulb most recently", this.name);
+      } else {
+        this.log.info("[%s] Setting power state to on", this.name);
+        this.bus.lastSent = this.type + this.zone;
+        this.send(this.commands[this.type].on(this.zone));
+      }
+    } else {
+      this.log.info("[%s] Setting power state to off", this.name);
+      this.bus.lastSent = "";
+      this.send(this.commands[this.type].off(this.zone));
+    }
+
+    this.state.On = value;
+    return value;
+  }
+
+  // Makes sure the right bulb is addressed (and HomeKit knows it is on) before sending other commands
+  ensureOn() {
+    this.setOn(true);
+    this.service.updateCharacteristic(hap.Characteristic.On, true);
+  }
+
+  setNightMode() {
+    this.log.info("[%s] Setting night mode", this.name);
+
+    this.send(this.commands[this.type].off(this.zone));
     // Ensure we're pausing for 100ms between these commands as per the spec
-    this.light.pause(100);
-    this.light.sendCommands(this.commands[this.type].nightMode(this.zone));
+    this.pause(100);
+    this.send(this.commands[this.type].nightMode(this.zone));
 
     // Manually clear last bulb sent so that "on" is sent when we next interact with this bulb
-    this.lastSent.bulb = null;
+    this.bus.lastSent = "";
+  }
 
-  } else {
-    // Send on command to ensure we're addressing the right bulb
-    this.lightbulbService.setCharacteristic(Characteristic.On, true);
+  setBrightness(value) {
+    if (value === 0) {
+      // If brightness is set to 0, turn off the bulb
+      this.log.info("[%s] Setting brightness to 0 (off)", this.name);
+      this.setOn(false);
+      this.service.updateCharacteristic(hap.Characteristic.On, false);
+      return value;
+    }
 
-    this.log("[" + this.name + "] Setting brightness to %s", level);
+    if (value <= 5 && this.type !== "rgb") {
+      // If setting brightness to 5 or lower, instead set night mode for bulbs that support it
+      this.setNightMode();
+      this.state.On = true;
+      return value;
+    }
+
+    this.ensureOn();
+    this.log.info("[%s] Setting brightness to %s", this.name, value);
 
     // If bulb supports it, set the absolute brightness specified
-    if (["rgb", "white"].indexOf(this.type) === -1) {
-      if (this.version === "v6" && this.type !== "bridge") {
-        this.light.sendCommands(this.commands[this.type].brightness(this.zone, level));
+    if (!["rgb", "white"].includes(this.type)) {
+      if (this.usesZoneArgument()) {
+        this.send(this.commands[this.type].brightness(this.zone, value));
       } else {
-        this.light.sendCommands(this.commands[this.type].brightness(level));
+        this.send(this.commands[this.type].brightness(value));
       }
-    } else {
-      // If this is an rgb or a white bulb, they only support brightness up and down.
-      if (this.type === "white" && level === 100) {
-        // But the white bulbs do have a "maximum brightness" command
-        this.light.sendCommands(this.commands[this.type].maxBright(this.zone));
-        this.brightness = 100;
+      return value;
+    }
+
+    // rgb and white bulbs only support brightness up and down
+    if (this.type === "white" && value === 100) {
+      // But the white bulbs do have a "maximum brightness" command
+      this.send(this.commands[this.type].maxBright(this.zone));
+      return value;
+    }
+
+    // Send the number of brightness up/down commands required to get from the value HomeKit
+    // last knew about to the target value (there are 10 steps of brightness)
+    const currentLevel = this.state.Brightness;
+    const diff = value - currentLevel;
+    const direction = Math.sign(diff);
+    let steps = Math.round(Math.abs(diff) / 10);
+
+    if (direction === 0 || steps === 0) {
+      this.log.info("[%s] Brightness change not large enough to move to next step for bulb", this.name);
+      // Don't change the internal value since we didn't make any change
+      return currentLevel;
+    }
+
+    this.log.debug("[%s] Setting brightness to internal value %d (%d steps away)", this.name, Math.round(currentLevel / 10), steps);
+
+    for (; steps > 0; steps--) {
+      if (direction === 1) {
+        this.send(this.commands[this.type].brightUp(this.zone));
+        this.log.debug("[%s] Sending brightness up command", this.name);
       } else {
-        // We're going to send the number of brightness up or down commands required to get to get from
-        // the current value that HomeKit knows to the target value
-
-        // Keeping track of the value separately from Homebridge so we know when to change across multiple small adjustments
-        if (this.brightness === -1) this.brightness = this.lightbulbService.getCharacteristic(Characteristic.Brightness).value;
-        var currentLevel = this.brightness;
-
-        var targetDiff = level - currentLevel;
-        var targetDirection = Math.sign(targetDiff);
-        targetDiff = Math.max(0, (Math.round(Math.abs(targetDiff) / 10))); // There are 10 steps of brightness
-
-        if (targetDirection === 0 || targetDirection === -0 || targetDiff === 0) {
-          this.log("[" + this.name + "] Change not large enough to move to next step for bulb");
-        } else {
-          this.log.debug("[" + this.name + "] Setting brightness to internal value %d (%d steps away)", Math.round(currentLevel / 10), targetDiff);
-
-          this.brightness = level;
-
-          for (; targetDiff > 0; targetDiff--) {
-            if (targetDirection === 1) {
-              this.light.sendCommands(this.commands[this.type].brightUp(this.zone));
-              this.log.debug("[" + this.name + "] Sending brightness up command");
-            } else if (targetDirection === -1) {
-              this.light.sendCommands(this.commands[this.type].brightDown(this.zone));
-              this.log.debug("[" + this.name + "] Sending brightness down command");
-            }
-          }
-        }
+        this.send(this.commands[this.type].brightDown(this.zone));
+        this.log.debug("[%s] Sending brightness down command", this.name);
       }
     }
+
+    return value;
   }
-  callback(null);
-};
 
-MiLightAccessory.prototype.setHue = function(value, callback, context) {
-  // Send on command to ensure we're addressing the right bulb
-  this.lightbulbService.setCharacteristic(Characteristic.On, true);
+  setHue(value) {
+    this.ensureOn();
+    this.log.info("[%s] Setting hue to %s", this.name, value);
 
-  this.log("[" + this.name + "] Setting hue to %s", value);
+    this.swapBrightnessValues(true);
 
-  if (["fullColor", "fullColor8Zone", "rgbw", "bridge"].indexOf(this.type) > -1 && this.lightbulbService.getCharacteristic(Characteristic.Saturation).value === 0 && this.hue !== -1 && context !== 'internal') {
-    this.log("[" + this.name + "] Saturation is 0, making sure bulb is in white mode");
-    // If this is a fullColor bulb, set the colour temperature to the last stored value, else (rgbw or bridge) just set to white mode
-    if (["fullColor", "fullColor8Zone"].indexOf(this.type) > -1) {
-      this.lightbulbService.getCharacteristic(Characteristic.ColorTemperature).setValue(this.lightbulbService.getCharacteristic(Characteristic.ColorTemperature).value, null);
+    const color = MilightHelper.hsvToMilightColor([value, 0, 0]);
+    if (this.usesZoneArgument()) {
+      this.send(this.commands[this.type].hue(this.zone, color, true));
     } else {
-      this.light.sendCommands(this.commands[this.type].whiteMode(this.zone));
+      this.send(this.commands[this.type].hue(color, true));
     }
-  } else if (this.type !== "white") {
-    this.hue = value;
 
-    if (this.version === "v6" && this.type !== "bridge") {
-      this.light.sendCommands(this.commands[this.type].hue(this.zone, helper.hsvToMilightColor([value, 0, 0]), true));
-    } else {
-      this.light.sendCommands(this.commands[this.type].hue(helper.hsvToMilightColor([value, 0, 0]), true));
-    }
+    return value;
   }
-  callback(null);
-};
 
-MiLightAccessory.prototype.setSaturation = function(value, callback) {
-  if (["rgbw", "bridge", "fullColor", "fullColor8Zone"].indexOf(this.type) > -1) {
+  setSaturation(value) {
+    if (!["rgbw", "bridge", "fullColor", "fullColor8Zone"].includes(this.type)) {
+      this.log.info("[%s] Setting saturation to %s (NOTE: No impact on %s bulbs)", this.name, value, this.type);
+      return value;
+    }
+
     if (value === 0) {
-      // Send on command to ensure we're addressing the right bulb
-      this.lightbulbService.setCharacteristic(Characteristic.On, true);
+      this.ensureOn();
+      this.log.info("[%s] Saturation set to 0, setting bulb to white", this.name);
 
-      this.log("[" + this.name + "] Saturation set to 0, setting bulb to white");
-      // If this is a fullColor bulb, set the colour temperature to the last stored value, else (rgbw or bridge) just set to white mode
-      if (["fullColor", "fullColor8Zone"].indexOf(this.type) > -1) {
-        this.lightbulbService.getCharacteristic(Characteristic.ColorTemperature).setValue(this.lightbulbService.getCharacteristic(Characteristic.ColorTemperature).value, null);
+      this.swapBrightnessValues(false);
+
+      if (FULL_COLOR_TYPES.includes(this.type)) {
+        // fullColor: go back to the last stored colour temperature, unless HomeKit also
+        // changed it in this update (the colour temperature step then sends it anyway)
+        if (this.charValue("ColorTemperature") === this.state.ColorTemperature) {
+          this.setColorTemperature(this.charValue("ColorTemperature"));
+        }
       } else {
-        this.light.sendCommands(this.commands[this.type].whiteMode(this.zone));
+        // rgbw or bridge: just set to white mode
+        this.send(this.commands[this.type].whiteMode(this.zone));
       }
+    } else if (FULL_COLOR_TYPES.includes(this.type)) {
+      this.ensureOn();
+      this.log.info("[%s] Setting saturation to %s", this.name, value);
+      this.send(this.commands[this.type].saturation(this.zone, value, true));
     } else {
-      if (["fullColor", "fullColor8Zone"].indexOf(this.type) > -1) {
-        // Send on command to ensure we're addressing the right bulb
-        this.lightbulbService.setCharacteristic(Characteristic.On, true);
-
-        this.log("[" + this.name + "] Setting saturation to %s", value);
-
-        this.light.sendCommands(this.commands[this.type].saturation(this.zone, value, true));
-      }
-
-      // We can get these commands out-of-order, so set the hue again just to be sure
-      this.log.info("[" + this.name + "] Saturation set to %s, but hue is not 0, resetting hue", value);
-      this.lightbulbService.getCharacteristic(Characteristic.Hue).setValue(this.lightbulbService.getCharacteristic(Characteristic.Hue).value, null, 'internal');
+      this.log.info("[%s] Saturation set to non-zero value %d, setting %s bulb back to colour mode", this.name, value, this.type);
+      this.setHue(this.charValue("Hue"));
     }
-  } else {
-    this.log.info("[" + this.name + "] Setting saturation to %s (NOTE: No impact on %s %s bulbs)", value, this.type, this.log.prefix);
+
+    return value;
   }
-  callback(null);
-};
 
-MiLightAccessory.prototype.setColorTemperature = function(value, callback) {
-  if (["fullColor", "fullColor8Zone"].indexOf(this.type) > -1) {
-    // Send on command to ensure we're addressing the right bulb
-    this.lightbulbService.setCharacteristic(Characteristic.On, true);
+  setColorTemperature(value) {
+    if (FULL_COLOR_TYPES.includes(this.type)) {
+      this.ensureOn();
+      this.log.info("[%s] Setting color temperature to %sK", this.name, Math.round(1000000 / value));
 
-    this.log("[" + this.name + "] Setting color temperature to %sK", Math.round(1000000 / value));
+      // There are only 100 steps of color temperature for fullColor bulbs, so convert from mired to 0-100
+      const milightValue = this.mkToMilight(value, 100);
 
-    // There are only 100 steps of color temperature for fullColor bulbs, so let's convert from megakelvin to a value from 0-100
-    miLightValue = this.mkToMilight(value, 100);
+      this.swapBrightnessValues(false);
 
-    this.log.debug("[" + this.name + "] Setting bulb color temperature to internal value %s", miLightValue);
+      this.log.debug("[%s] Setting bulb color temperature to internal value %s", this.name, milightValue);
+      this.send(this.commands[this.type].whiteTemperature(this.zone, milightValue));
+      return value;
+    }
 
-    this.light.sendCommands(this.commands[this.type].whiteTemperature(this.zone, miLightValue));
-  } else if (this.type === "white") {
-    // Send on command to ensure we're addressing the right bulb
-    this.lightbulbService.setCharacteristic(Characteristic.On, true);
+    if (this.type === "white") {
+      this.ensureOn();
 
-    // White bulbs don't support setting an absolue colour temp, so we'll do some math to figure out how to get there
+      // White bulbs don't support setting an absolute colour temp, so figure out how many steps to take
+      const currentLevel = this.state.ColorTemperature;
+      let steps = this.mkToMilight(currentLevel, 10) - this.mkToMilight(value, 10);
+      const direction = Math.sign(steps);
+      steps = Math.abs(steps);
 
-    // Keeping track of the value separately from Homebridge so we know when to change across multiple small adjustments
-    if (this.ct === -1) this.ct = this.lightbulbService.getCharacteristic(Characteristic.ColorTemperature).value;
-    var currentLevel = this.ct;
+      if (direction === 0 || steps === 0) {
+        this.log.info("[%s] Change not large enough to move to next step for bulb", this.name);
+        // Don't change the internal value since we didn't make any change
+        return currentLevel;
+      }
 
-    var targetDiff = this.mkToMilight(currentLevel, 10) - this.mkToMilight(value, 10);
-    var targetDirection = Math.sign(targetDiff);
-    targetDiff = Math.abs(targetDiff);
+      this.log.info("[%s] Setting color temperature to %sK", this.name, Math.round(1000000 / value));
+      this.log.debug("[%s] Setting bulb color temperature to internal value %d (%d steps away)", this.name, this.mkToMilight(value, 10), steps);
 
-    if (targetDirection === 0 || targetDirection === -0 || targetDiff === 0) {
-      this.log("[" + this.name + "] Change not large enough to move to next step for bulb");
-    } else {
-      this.log("[" + this.name + "] Setting color temperature to %sK", Math.round(1000000 / value));
-
-      this.log.debug("[" + this.name + "] Setting bulb color temperature to internal value %d (%d steps away)", this.mkToMilight(value, 10), targetDiff);
-
-      this.ct = value;
-
-      for (; targetDiff > 0; targetDiff--) {
-        if (targetDirection === -1) {
-          this.light.sendCommands(this.commands[this.type].cooler(this.zone));
-          this.log.debug("[" + this.name + "] Sending bulb cooler command");
-        } else if (targetDirection === 1) {
-          this.light.sendCommands(this.commands[this.type].warmer(this.zone));
-          this.log.debug("[" + this.name + "] Sending bulb warmer command");
+      for (; steps > 0; steps--) {
+        if (direction === -1) {
+          this.send(this.commands[this.type].cooler(this.zone));
+          this.log.debug("[%s] Sending bulb cooler command", this.name);
+        } else {
+          this.send(this.commands[this.type].warmer(this.zone));
+          this.log.debug("[%s] Sending bulb warmer command", this.name);
         }
       }
     }
+
+    return value;
   }
-  callback(null);
-};
 
-MiLightAccessory.prototype.mkToMilight = function(mk, scale) {
-  var props = this.lightbulbService.getCharacteristic(Characteristic.ColorTemperature).props;
+  mkToMilight(mk, scale) {
+    return Math.max(0, Math.abs(Math.round(Math.abs(mk - CT_MIN) / ((CT_MAX - CT_MIN) / scale)) - scale));
+  }
 
-  return Math.max(0, Math.abs((Math.round(Math.abs(mk - props.minValue) / ((props.maxValue - props.minValue) / scale))) - scale));
+  // White and colour mode have separate brightness values on the bulb, so remember both
+  swapBrightnessValues(colorMode) {
+    if (this.state.colorMode === colorMode) {
+      return;
+    }
+
+    // Remember what the bulb currently has for the mode we're leaving
+    if (this.state.colorMode) {
+      this.state.colorBrightness = this.state.Brightness;
+    } else {
+      this.state.whiteBrightness = this.state.Brightness;
+    }
+
+    this.state.colorMode = colorMode;
+
+    // If HomeKit asked for a new brightness in this same update, that wins; otherwise
+    // restore the brightness last used in the mode we're switching in to
+    const target = this.brightnessRequested
+      ? this.charValue("Brightness")
+      : (colorMode ? this.state.colorBrightness : this.state.whiteBrightness);
+
+    this.service.updateCharacteristic(hap.Characteristic.Brightness, target);
+  }
 }
-
-MiLightAccessory.prototype.identify = function(callback) {
-  this.log("[" + this.name + "] Identify requested!");
-  callback(null); // success
-};
-
-MiLightAccessory.prototype.getServices = function() {
-  this.informationService = new Service.AccessoryInformation();
-
-  this.informationService
-    .setCharacteristic(Characteristic.Manufacturer, this.log.prefix)
-    .setCharacteristic(Characteristic.Model, this.type)
-    .setCharacteristic(Characteristic.SerialNumber, "12345");
-
-  this.lightbulbService = new Service.Lightbulb(this.name);
-
-  this.lightbulbService
-    .getCharacteristic(Characteristic.On)
-    .on("set", this.setPowerState.bind(this));
-
-  this.lightbulbService
-    .addCharacteristic(new Characteristic.Brightness())
-    .on("set", this.setBrightness.bind(this));
-
-  if (["fullColor", "fullColor8Zone", "rgbw", "rgb", "bridge"].indexOf(this.type) > -1) {
-    this.lightbulbService
-      .addCharacteristic(new Characteristic.Saturation())
-      .on("set", this.setSaturation.bind(this));
-
-    this.lightbulbService
-      .addCharacteristic(new Characteristic.Hue())
-      .on("set", this.setHue.bind(this));
-  }
-
-  if (["fullColor", "fullColor8Zone", "white"].indexOf(this.type) > -1) {
-    this.lightbulbService
-      .addCharacteristic(new Characteristic.ColorTemperature())
-      // maxValue 370 = 2700K (1000000/2700)
-      // minValue 153 = 6500K (1000000/6500)
-      .updateValue(370)
-      .setProps({
-        maxValue: 370,
-        minValue: 153
-      })
-      .on("set", this.setColorTemperature.bind(this));
-  }
-
-  return [this.informationService, this.lightbulbService];
-};
