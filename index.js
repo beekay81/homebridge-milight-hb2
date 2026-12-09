@@ -323,6 +323,17 @@ class MiLightAccessory {
         continue;
       }
 
+      if (characteristic === "Brightness" && value === 0) {
+        // Some controllers (e.g. Google Home) leave HomeKit's brightness at 0 after "off".
+        // Switching off is handled by the On characteristic, so a brightness of 0 must never
+        // switch the bulb off again right after it was switched on.
+        if (this.charValue("On")) {
+          this.log.debug("[%s] Ignoring brightness 0 while the bulb is on, keeping %s", this.name, this.state.Brightness);
+          this.service.updateCharacteristic(hap.Characteristic.Brightness, this.state.Brightness);
+        }
+        continue;
+      }
+
       if (characteristic === "Hue" && this.charValue("Saturation") === 0) {
         this.state.Hue = value;
         this.log.debug("[%s] Not setting bulb hue to %d as we've already put the bulb in white mode (saturation == 0)", this.name, value);
@@ -389,14 +400,6 @@ class MiLightAccessory {
   }
 
   setBrightness(value) {
-    if (value === 0) {
-      // If brightness is set to 0, turn off the bulb
-      this.log.info("[%s] Setting brightness to 0 (off)", this.name);
-      this.setOn(false);
-      this.service.updateCharacteristic(hap.Characteristic.On, false);
-      return value;
-    }
-
     if (value <= 5 && this.type !== "rgb") {
       // If setting brightness to 5 or lower, instead set night mode for bulbs that support it
       this.setNightMode();
