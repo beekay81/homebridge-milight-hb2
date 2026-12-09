@@ -1,8 +1,8 @@
 {
   "name": "homebridge-milight-hb2",
   "displayName": "MiLight",
-  "version": "2.0.0",
-  "description": "MiLight/LimitlessLED/Easybulb platform plugin for Homebridge 1.8+ and Homebridge 2",
+  "version": "2.0.1",
+  "description": "MiLight/LimitlessLED/Easybulb platform plugin for Homebridge 2",
   "author": "Sam Edwards <sam@samedwards.ca> (https://samedwards.ca/)",
   "license": "MIT",
   "repository": {
@@ -26,8 +26,8 @@
     "easybulb"
   ],
   "engines": {
-    "node": "^20.18.0 || ^22.10.0 || ^24.0.0",
-    "homebridge": "^1.8.0 || ^2.0.0-beta.0"
+    "node": "^22.10.0 || ^24.0.0 || ^26.0.0",
+    "homebridge": "^2.0.0"
   },
   "dependencies": {
     "node-milight-promise": "^0.3.2"
