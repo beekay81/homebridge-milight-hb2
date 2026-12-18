@@ -33,9 +33,24 @@
               "type": "string",
               "default": "v2",
               "oneOf": [
-                { "title": "v2 (3-byte UDP commands)", "enum": ["v2"] },
-                { "title": "v3 (2-byte UDP commands)", "enum": ["v3"] },
-                { "title": "v6 (iBox / bridge 3.0)", "enum": ["v6"] }
+                {
+                  "title": "v2 (3-byte UDP commands)",
+                  "enum": [
+                    "v2"
+                  ]
+                },
+                {
+                  "title": "v3 (2-byte UDP commands)",
+                  "enum": [
+                    "v3"
+                  ]
+                },
+                {
+                  "title": "v6 (iBox / bridge 3.0)",
+                  "enum": [
+                    "v6"
+                  ]
+                }
               ]
             },
             "delay": {
@@ -65,27 +80,68 @@
                 "fullColor": {
                   "title": "fullColor (v6 only)",
                   "type": "array",
-                  "items": { "title": "Name", "type": "string" }
+                  "items": {
+                    "title": "Name",
+                    "type": "string"
+                  }
                 },
                 "rgbw": {
                   "title": "rgbw",
                   "type": "array",
-                  "items": { "title": "Name", "type": "string" }
+                  "items": {
+                    "title": "Name",
+                    "type": "string"
+                  }
                 },
                 "rgb": {
                   "title": "rgb (single zone)",
                   "type": "array",
-                  "items": { "title": "Name", "type": "string" }
+                  "items": {
+                    "title": "Name",
+                    "type": "string"
+                  }
                 },
                 "white": {
                   "title": "white",
                   "type": "array",
-                  "items": { "title": "Name", "type": "string" }
+                  "items": {
+                    "title": "Name",
+                    "type": "string"
+                  }
                 },
                 "bridge": {
                   "title": "bridge light (iBox1, v6 only)",
                   "type": "array",
-                  "items": { "title": "Name", "type": "string" }
+                  "items": {
+                    "title": "Name",
+                    "type": "string"
+                  }
+                }
+              }
+            },
+            "effects": {
+              "title": "Effects (rgbw bulbs on v2/v3 bridges only)",
+              "type": "array",
+              "items": {
+                "type": "object",
+                "properties": {
+                  "name": {
+                    "title": "Switch name (must be unique)",
+                    "type": "string",
+                    "placeholder": "Decke Farbwechsel"
+                  },
+                  "light": {
+                    "title": "Light name",
+                    "type": "string",
+                    "placeholder": "Decke"
+                  },
+                  "mode": {
+                    "title": "Mode (1-9)",
+                    "type": "integer",
+                    "minimum": 1,
+                    "maximum": 9,
+                    "description": "Number of 'next effect' presses after white mode. Try 1-9 to find the effect you want. Set 'Command repeat' of the bridge to 1."
+                  }
                 }
               }
             }

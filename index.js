@@ -95,6 +95,8 @@ class MiLightPlatform {
     const debounceTime = bridgeConfig.debounceTime || 150;
     let use8Zone = bridgeConfig.use8Zone;
 
+    const bridgeBulbs = [];
+
     for (const lightType of Object.keys(lights)) {
       const names = lights[lightType];
 
@@ -177,12 +179,51 @@ class MiLightPlatform {
           continue;
         }
 
-        foundBulbs.push(new MiLightAccessory(this, bus, {
+        const bulb = new MiLightAccessory(this, bus, {
           name: String(names[i]),
           type: (lightType === "fullColor" && use8Zone === true) ? "fullColor8Zone" : lightType,
           zone: i + 1,
           debounceTime: debounceTime,
-        }));
+        });
+        foundBulbs.push(bulb);
+        bridgeBulbs.push(bulb);
+      }
+    }
+
+    this.setupEffects(bridgeConfig, version, bridgeBulbs, foundBulbs);
+  }
+
+  // Effects are exposed as one switch per effect. Only rgbw bulbs on v2/v3 bridges are supported:
+  // these bridges can't select an effect directly, only "next effect", so `mode` is the number of
+  // "next effect" presses after switching the bulb to white mode.
+  setupEffects(bridgeConfig, version, bridgeBulbs, foundBulbs) {
+    const effects = Array.isArray(bridgeConfig.effects) ? bridgeConfig.effects : [];
+
+    for (const effect of effects) {
+      if (!effect || isSkipped(effect.name) || isSkipped(effect.light)) {
+        this.log.error("Effects need a 'name' and a 'light'.");
+        continue;
+      }
+
+      const name = String(effect.name);
+      const bulb = bridgeBulbs.find((b) => b.name === String(effect.light));
+      const mode = parseInt(effect.mode, 10);
+
+      if (!bulb) {
+        this.log.error("Effect '%s': light '%s' not found on this bridge.", name, effect.light);
+      } else if (version === "v6" || bulb.type !== "rgbw") {
+        this.log.warn("Effect '%s': effects are only supported for rgbw bulbs on v2/v3 bridges.", name);
+      } else if (!(mode >= 1 && mode <= 9)) {
+        this.log.error("Effect '%s': 'mode' must be a number from 1 to 9.", name);
+      } else if (foundBulbs.some((a) => a.name === name)) {
+        this.log.error("Effect '%s': the name is already used by another accessory, please choose a unique one.", name);
+      } else {
+        if (bridgeConfig.repeat > 1) {
+          this.log.warn("Effect '%s': 'repeat' should be 1 for this bridge, otherwise 'next effect' is sent several times.", name);
+        }
+        const accessory = new MiLightEffectAccessory(this, bulb, name, mode);
+        bulb.effects.push(accessory);
+        foundBulbs.push(accessory);
       }
     }
   }
@@ -216,6 +257,9 @@ class MiLightAccessory {
     };
 
     this.timer = null;
+    this.effects = [];
+    this.activeEffect = null;
+    this.brightnessRequested = false;
     this.createServices();
   }
 
@@ -373,6 +417,7 @@ class MiLightAccessory {
       }
     } else {
       this.log.info("[%s] Setting power state to off", this.name);
+      this.stopActiveEffect();
       this.bus.lastSent = "";
       this.send(this.commands[this.type].off(this.zone));
     }
@@ -389,6 +434,7 @@ class MiLightAccessory {
 
   setNightMode() {
     this.log.info("[%s] Setting night mode", this.name);
+    this.stopActiveEffect();
 
     this.send(this.commands[this.type].off(this.zone));
     // Ensure we're pausing for 100ms between these commands as per the spec
@@ -456,6 +502,7 @@ class MiLightAccessory {
   }
 
   setHue(value) {
+    this.stopActiveEffect();
     this.ensureOn();
     this.log.info("[%s] Setting hue to %s", this.name, value);
 
@@ -478,6 +525,7 @@ class MiLightAccessory {
     }
 
     if (value === 0) {
+      this.stopActiveEffect();
       this.ensureOn();
       this.log.info("[%s] Saturation set to 0, setting bulb to white", this.name);
 
@@ -498,8 +546,13 @@ class MiLightAccessory {
       this.log.info("[%s] Setting saturation to %s", this.name, value);
       this.send(this.commands[this.type].saturation(this.zone, value, true));
     } else {
-      this.log.info("[%s] Saturation set to non-zero value %d, setting %s bulb back to colour mode", this.name, value, this.type);
-      this.setHue(this.charValue("Hue"));
+      if (this.charValue("Hue") !== this.state.Hue) {
+        // The hue step of this same update switches the bulb to colour mode
+        this.log.debug("[%s] Saturation set to %d, colour mode follows with the new hue", this.name, value);
+      } else {
+        this.log.info("[%s] Saturation set to non-zero value %d, setting %s bulb back to colour mode", this.name, value, this.type);
+        this.setHue(this.charValue("Hue"));
+      }
     }
 
     return value;
@@ -552,6 +605,51 @@ class MiLightAccessory {
     return value;
   }
 
+  // ---------------------------------------------------------------- effects
+
+  stopActiveEffect() {
+    if (this.activeEffect) {
+      this.activeEffect.setSwitch(false);
+      this.activeEffect = null;
+    }
+  }
+
+  startEffect(effect) {
+    if (this.activeEffect && this.activeEffect !== effect) {
+      this.activeEffect.setSwitch(false);
+    }
+    this.activeEffect = effect;
+
+    this.log.info("[%s] Starting effect '%s' (mode %d)", this.name, effect.name, effect.mode);
+
+    // "Next effect" targets the bulb that was addressed last, so make sure that's this one.
+    // Going through white mode first gives the effect counter a known starting point.
+    this.ensureOn();
+    this.send(this.commands.rgbw.whiteMode(this.zone));
+    for (let i = 0; i < effect.mode; i++) {
+      this.send(this.commands.rgbw.effectModeNext());
+    }
+  }
+
+  stopEffect(effect) {
+    if (this.activeEffect !== effect) {
+      return;
+    }
+
+    this.log.info("[%s] Stopping effect '%s'", this.name, effect.name);
+    this.activeEffect = null;
+    this.brightnessRequested = false;
+
+    // Go back to the colour or white the bulb had in HomeKit
+    if (this.charValue("Saturation") > 0) {
+      this.state.Hue = this.setHue(this.charValue("Hue"));
+    } else {
+      this.ensureOn();
+      this.swapBrightnessValues(false);
+      this.send(this.commands.rgbw.whiteMode(this.zone));
+    }
+  }
+
   mkToMilight(mk, scale) {
     return Math.max(0, Math.abs(Math.round(Math.abs(mk - CT_MIN) / ((CT_MAX - CT_MIN) / scale)) - scale));
   }
@@ -578,5 +676,45 @@ class MiLightAccessory {
       : (colorMode ? this.state.colorBrightness : this.state.whiteBrightness);
 
     this.service.updateCharacteristic(hap.Characteristic.Brightness, target);
+  }
+}
+
+class MiLightEffectAccessory {
+  constructor(platform, bulb, name, mode) {
+    this.log = platform.log;
+    this.platformName = platform.config.name || PLATFORM_NAME;
+    this.bulb = bulb;
+    this.name = name;
+    this.mode = mode;
+
+    const { Service, Characteristic } = hap;
+
+    this.informationService = new Service.AccessoryInformation();
+    this.informationService
+      .setCharacteristic(Characteristic.Manufacturer, this.platformName)
+      .setCharacteristic(Characteristic.Model, "Effect")
+      .setCharacteristic(Characteristic.SerialNumber, `${bulb.bus.host || "broadcast"}-${bulb.type}-${bulb.zone}-effect-${mode}`);
+
+    this.service = new Service.Switch(this.name);
+    this.service.getCharacteristic(Characteristic.On)
+      .onSet((value) => {
+        if (value) {
+          this.bulb.startEffect(this);
+        } else {
+          this.bulb.stopEffect(this);
+        }
+      });
+  }
+
+  setSwitch(on) {
+    this.service.updateCharacteristic(hap.Characteristic.On, on);
+  }
+
+  getServices() {
+    return [this.informationService, this.service];
+  }
+
+  identify() {
+    this.log.info("[%s] Identify requested!", this.name);
   }
 }
